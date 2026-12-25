@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import type { PluginSDK, QueryParam } from "@treeline-money/plugin-sdk";
+  import { addDays, everyDays, everyMonths, fromDay, toDay } from "./dates";
 
   interface Props {
     sdk: PluginSDK;
@@ -126,8 +127,7 @@
 
   // Chart data points (starting balance + all projected items)
   let chartData = $derived.by(() => {
-    const today = new Date();
-    const todayStr = today.toISOString().split('T')[0];
+    const todayStr = toDay(new Date());
 
     // Start with today's balance
     const points: { date: string; balance: number; label: string }[] = [
@@ -392,7 +392,7 @@ ORDER BY ABS(avg_amount) DESC`;
 
   function openAddModal(suggestion?: Suggestion) {
     const today = new Date();
-    const todayStr = today.toISOString().split('T')[0];
+    const todayStr = toDay(today);
     const currentMonth = todayStr.substring(0, 7); // YYYY-MM
 
     if (suggestion) {
@@ -403,7 +403,7 @@ ORDER BY ABS(avg_amount) DESC`;
       formFrequency = suggestion.frequency;
 
       // Get day of month from last transaction, clamping to 1-28 or 0 for last day
-      const lastDate = new Date(suggestion.last_date);
+      const lastDate = fromDay(suggestion.last_date);
       const dayOfLastTx = lastDate.getDate();
       formDayOfMonth = dayOfLastTx > 28 ? 0 : dayOfLastTx; // 29+ becomes "last day"
 
@@ -414,7 +414,7 @@ ORDER BY ABS(avg_amount) DESC`;
         while (nextDate < today) {
           nextDate.setDate(nextDate.getDate() + suggestion.interval_days);
         }
-        formStartDate = nextDate.toISOString().split('T')[0];
+        formStartDate = toDay(nextDate);
       } else {
         // For monthly+, use current or next month
         formStartDate = currentMonth;
@@ -461,51 +461,22 @@ ORDER BY ABS(avg_amount) DESC`;
       } else {
         // Recurring - generate multiple items with same series_id
         const seriesId = generateId();
+        let days: string[];
 
         if (formFrequency === "weekly" || formFrequency === "biweekly") {
-          // Day-based intervals
-          const startDate = new Date(formStartDate);
-          const endDate = new Date(startDate);
-          endDate.setMonth(endDate.getMonth() + formDurationMonths);
-          const intervalDays = getIntervalDays(formFrequency);
-
-          let currentDate = new Date(startDate);
-          while (currentDate <= endDate) {
-            const id = generateId();
-            const dateStr = currentDate.toISOString().split('T')[0];
-            await sdk.execute(`
-              INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-              VALUES (?, ?, ?, ?, ?)
-            `, [id, seriesId, formDescription, amount, dateStr]);
-            currentDate.setDate(currentDate.getDate() + intervalDays);
-          }
+          const interval = getIntervalDays(formFrequency);
+          days = everyDays(fromDay(formStartDate), interval, formDurationMonths);
         } else {
-          // Month-based: monthly, quarterly, annual
           // formStartDate is YYYY-MM format
-          const [startYear, startMonth] = formStartDate.split('-').map(Number);
-          const monthIncrement = formFrequency === "monthly" ? 1 : formFrequency === "quarterly" ? 3 : 12;
-
-          let currentYear = startYear;
-          let currentMonth = startMonth - 1; // JS months are 0-indexed
-          let count = 0;
-          const maxOccurrences = Math.ceil(formDurationMonths / monthIncrement);
-
-          while (count < maxOccurrences) {
-            const currentDate = getDateForMonth(currentYear, currentMonth, formDayOfMonth);
-            const id = generateId();
-            const dateStr = currentDate.toISOString().split('T')[0];
-            await sdk.execute(`
-              INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-              VALUES (?, ?, ?, ?, ?)
-            `, [id, seriesId, formDescription, amount, dateStr]);
-
-            currentMonth += monthIncrement;
-            if (currentMonth >= 12) {
-              currentYear += Math.floor(currentMonth / 12);
-              currentMonth = currentMonth % 12;
-            }
-            count++;
-          }
+          const [year, month] = formStartDate.split('-').map(Number);
+          const interval = getIntervalMonths(formFrequency);
+          days = everyMonths(year, month - 1, formDayOfMonth, interval, formDurationMonths);
+        }
+        for (const day of days) {
+          await sdk.execute(`
+            INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
+            VALUES (?, ?, ?, ?, ?)
+          `, [generateId(), seriesId, formDescription, amount, day]);
         }
       }
 
@@ -525,26 +496,18 @@ ORDER BY ABS(avg_amount) DESC`;
     }
   }
 
+  function getIntervalMonths(frequency: string): number {
+    switch (frequency) {
+      case "quarterly": return 3;
+      case "annual": return 12;
+      default: return 1;
+    }
+  }
+
   function getOrdinalSuffix(n: number): string {
     const s = ["th", "st", "nd", "rd"];
     const v = n % 100;
     return s[(v - 20) % 10] || s[v] || s[0];
-  }
-
-  function getDateForMonth(year: number, month: number, dayOfMonth: number): Date {
-    // dayOfMonth: 1-28 for specific day, 0 for last day
-    if (dayOfMonth === 0) {
-      // Last day of month: go to first of next month, subtract one day
-      return new Date(year, month + 1, 0);
-    }
-    return new Date(year, month, dayOfMonth);
-  }
-
-  function advanceByMonths(date: Date, months: number, dayOfMonth: number): Date {
-    const newMonth = date.getMonth() + months;
-    const newYear = date.getFullYear() + Math.floor(newMonth / 12);
-    const adjustedMonth = ((newMonth % 12) + 12) % 12;
-    return getDateForMonth(newYear, adjustedMonth, dayOfMonth);
   }
 
   function openEditModal(item: ScheduledItem) {
@@ -676,63 +639,25 @@ ORDER BY ABS(avg_amount) DESC`;
     }
 
     try {
+      // Start after the last item
+      let days: string[];
       if (info.frequency === "weekly" || info.frequency === "biweekly") {
-        // Day-based intervals
-        const startDate = new Date(info.lastDate);
-        startDate.setDate(startDate.getDate() + info.intervalDays); // Start after last item
-
-        const endDate = new Date(startDate);
-        endDate.setMonth(endDate.getMonth() + extendDurationMonths);
-
-        let currentDate = new Date(startDate);
-        let count = 0;
-        while (currentDate <= endDate) {
-          const id = generateId();
-          const dateStr = currentDate.toISOString().split('T')[0];
-          await sdk.execute(`
-            INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-            VALUES (?, ?, ?, ?, ?)
-          `, [id, info.seriesId, info.description, info.amount, dateStr]);
-          currentDate.setDate(currentDate.getDate() + info.intervalDays);
-          count++;
-        }
-        await loadItems();
-        closeExtendModal();
-        sdk.toast.success(`Extended ${info.description}`, `Added ${count} occurrences`);
+        const start = addDays(info.lastDate, info.intervalDays);
+        days = everyDays(start, info.intervalDays, extendDurationMonths);
       } else {
-        // Month-based: monthly, quarterly, annual
-        const monthIncrement = info.frequency === "monthly" ? 1 : info.frequency === "quarterly" ? 3 : 12;
-        const maxOccurrences = Math.ceil(extendDurationMonths / monthIncrement);
-
-        // Start from the month after the last item
-        let currentYear = info.lastDate.getFullYear();
-        let currentMonth = info.lastDate.getMonth() + monthIncrement;
-        if (currentMonth >= 12) {
-          currentYear += Math.floor(currentMonth / 12);
-          currentMonth = currentMonth % 12;
-        }
-
-        let count = 0;
-        while (count < maxOccurrences) {
-          const currentDate = getDateForMonth(currentYear, currentMonth, info.dayOfMonth);
-          const id = generateId();
-          const dateStr = currentDate.toISOString().split('T')[0];
-          await sdk.execute(`
-            INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-            VALUES (?, ?, ?, ?, ?)
-          `, [id, info.seriesId, info.description, info.amount, dateStr]);
-
-          currentMonth += monthIncrement;
-          if (currentMonth >= 12) {
-            currentYear += Math.floor(currentMonth / 12);
-            currentMonth = currentMonth % 12;
-          }
-          count++;
-        }
-        await loadItems();
-        closeExtendModal();
-        sdk.toast.success(`Extended ${info.description}`, `Added ${count} occurrences`);
+        const interval = getIntervalMonths(info.frequency);
+        const month = info.lastDate.getMonth() + interval;
+        days = everyMonths(info.lastDate.getFullYear(), month, info.dayOfMonth, interval, extendDurationMonths);
       }
+      for (const day of days) {
+        await sdk.execute(`
+          INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
+          VALUES (?, ?, ?, ?, ?)
+        `, [generateId(), info.seriesId, info.description, info.amount, day]);
+      }
+      await loadItems();
+      closeExtendModal();
+      sdk.toast.success(`Extended ${info.description}`, `Added ${days.length} occurrences`);
     } catch (e) {
       sdk.toast.error("Failed to extend series", e instanceof Error ? e.message : String(e));
     }
