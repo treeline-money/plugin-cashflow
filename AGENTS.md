@@ -31,9 +31,18 @@ CREATE TABLE IF NOT EXISTS plugin_cashflow.scheduled (
   description VARCHAR NOT NULL,
   amount DECIMAL(12,2) NOT NULL,  -- positive for income, negative for expenses
   date DATE NOT NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  currency VARCHAR                -- see below (migration 2)
 )
 ```
+
+### Currencies
+
+Accounts can have different currencies, and there are no exchange rates. So the view shows
+one currency at a time, with a switch that's only there if there are several
+(`src/currencies.ts`, `src/CurrencyTabs.svelte`). `currency` is NULL as long as there's only one. When a second one shows up, every row without
+one gets the one of the selected accounts, or
+else the usual one, from Settings.
 
 Note: Recurring patterns are stored as multiple individual items with the same `series_id`. The plugin auto-detects patterns from transaction history and creates series.
 
