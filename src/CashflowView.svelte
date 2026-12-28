@@ -2,6 +2,8 @@
   import { onMount, onDestroy } from "svelte";
   import type { PluginSDK, QueryParam } from "@treeline-money/plugin-sdk";
   import { addDays, everyDays, everyMonths, fromDay, toDay } from "./dates";
+  import CurrencyTabs from "./CurrencyTabs.svelte";
+  import { currencyOfAccounts, loadCurrencies } from "./currencies";
 
   interface Props {
     sdk: PluginSDK;
@@ -12,6 +14,7 @@
   interface PluginSettings {
     selectedAccountIds?: string[];
     horizonMonths?: number;
+    currency?: string;
   }
 
   interface ScheduledItem {
@@ -41,7 +44,12 @@
     running_balance: number;
   }
 
-  // State
+  // State. Items and accounts are those in the currency that's shown.
+  let currencies = $state<string[]>([]);
+  let chosenCurrency = $state<string | null>(null);
+  let currency = $derived(currencies.find(c => c === chosenCurrency) ?? currencies[0]);
+  // Only needed if there are several
+  let ownCurrency = $derived(currencies.length > 1 ? currency : null);
   let items = $state<ScheduledItem[]>([]);
   let accounts = $state<Account[]>([]);
   let selectedAccountIds = $state<Set<string>>(new Set());
@@ -169,6 +177,14 @@
   let unsubscribe: (() => void) | null = null;
 
   async function reloadData() {
+    const settings = await sdk.settings.get<PluginSettings>() || {};
+    if (settings.currency) chosenCurrency = settings.currency;
+    currencies = await loadCurrencies(sdk, "accounts", ["plugin_cashflow.scheduled"], async () => {
+      const planned = await currencyOfAccounts(sdk, settings.selectedAccountIds ?? []);
+      if (planned) {
+        await sdk.execute("UPDATE plugin_cashflow.scheduled SET currency = ? WHERE currency IS NULL", [planned]);
+      }
+    });
     await loadAccounts();
     await loadItems();
     await loadSuggestions();
@@ -190,6 +206,13 @@
     if (unsubscribe) unsubscribe();
   });
 
+  async function chooseCurrency(chosen: string) {
+    const settings = await sdk.settings.get<PluginSettings>() || {};
+    await sdk.settings.set({ ...settings, currency: chosen });
+    cursorIndex = 0;
+    await reloadData();
+  }
+
   async function loadAccounts() {
     try {
       // Get all accounts with balance from snapshots
@@ -209,8 +232,9 @@
           a.account_type
         FROM accounts a
         LEFT JOIN latest_snapshots s ON a.account_id = s.account_id AND s.rn = 1
+        ${ownCurrency ? "WHERE a.currency = ?" : ""}
         ORDER BY COALESCE(NULLIF(a.nickname, ''), NULLIF(a.name, ''), a.account_type, 'Account')
-      `);
+      `, ownCurrency ? [ownCurrency] : []);
       accounts = rows.map((r: any) => ({
         id: r[0] as string,
         name: r[1] as string,
@@ -234,12 +258,14 @@
         const validSaved = savedSelection.filter(id => validAccountIds.has(id));
         if (validSaved.length > 0) {
           selectedAccountIds = new Set(validSaved);
-        } else if (accounts.length > 0) {
-          selectedAccountIds = new Set([accounts[0].id]);
+        } else {
+          selectedAccountIds = new Set(accounts.slice(0, 1).map(a => a.id));
         }
       } else if (accounts.length > 0) {
         // Default to first account
         selectedAccountIds = new Set([accounts[0].id]);
+      } else {
+        selectedAccountIds = new Set();
       }
     } catch (e) {
       console.error("Failed to load accounts", e);
@@ -249,7 +275,9 @@
   async function loadItems() {
     try {
       const rows = await sdk.query<any>(
-        "SELECT id, series_id, description, amount, date FROM plugin_cashflow.scheduled ORDER BY date"
+        `SELECT id, series_id, description, amount, date FROM plugin_cashflow.scheduled
+         ${ownCurrency ? "WHERE currency = ?" : ""} ORDER BY date`,
+        ownCurrency ? [ownCurrency] : []
       );
       items = rows.map((r: any) => ({
         id: r[0] as string,
@@ -267,7 +295,7 @@
   function getSuggestionSQL(accountIds: string[]): { sql: string; params: QueryParam[] } {
     const accountFilter = accountIds.length > 0
       ? `AND account_id IN (${accountIds.map(() => '?').join(', ')})`
-      : '';
+      : ownCurrency ? `AND currency = '${ownCurrency.replace(/'/g, "''")}'` : '';
 
     const sql = `WITH base_transactions AS (
   SELECT
@@ -384,7 +412,10 @@ ORDER BY ABS(avg_amount) DESC`;
     selectedAccountIds = newSelection;
     // Save to plugin settings
     const settings = await sdk.settings.get<PluginSettings>() || {};
-    settings.selectedAccountIds = Array.from(newSelection);
+    // Those in other currencies aren't shown now, but stay selected.
+    const shown = new Set(accounts.map(a => a.id));
+    const others = (settings.selectedAccountIds ?? []).filter(id => !shown.has(id));
+    settings.selectedAccountIds = [...others, ...newSelection];
     await sdk.settings.set(settings);
     // Reload suggestions for new account selection
     await loadSuggestions();
@@ -455,9 +486,9 @@ ORDER BY ABS(avg_amount) DESC`;
         // Single item
         const id = generateId();
         await sdk.execute(`
-          INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-          VALUES (?, NULL, ?, ?, ?)
-        `, [id, formDescription, amount, formDate]);
+          INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date, currency)
+          VALUES (?, NULL, ?, ?, ?, ?)
+        `, [id, formDescription, amount, formDate, ownCurrency]);
       } else {
         // Recurring - generate multiple items with same series_id
         const seriesId = generateId();
@@ -474,9 +505,9 @@ ORDER BY ABS(avg_amount) DESC`;
         }
         for (const day of days) {
           await sdk.execute(`
-            INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-            VALUES (?, ?, ?, ?, ?)
-          `, [generateId(), seriesId, formDescription, amount, day]);
+            INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date, currency)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `, [generateId(), seriesId, formDescription, amount, day, ownCurrency]);
         }
       }
 
@@ -651,9 +682,9 @@ ORDER BY ABS(avg_amount) DESC`;
       }
       for (const day of days) {
         await sdk.execute(`
-          INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date)
-          VALUES (?, ?, ?, ?, ?)
-        `, [generateId(), info.seriesId, info.description, info.amount, day]);
+          INSERT INTO plugin_cashflow.scheduled (id, series_id, description, amount, date, currency)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `, [generateId(), info.seriesId, info.description, info.amount, day, ownCurrency]);
       }
       await loadItems();
       closeExtendModal();
@@ -672,11 +703,11 @@ ORDER BY ABS(avg_amount) DESC`;
 
   // Formatting
   function formatCurrency(amount: number): string {
-    return sdk.currency.format(amount);
+    return sdk.currency.format(amount, currency);
   }
 
   function formatCurrencyFull(amount: number): string {
-    return sdk.currency.format(amount);
+    return sdk.currency.format(amount, currency);
   }
 
   function formatDate(dateStr: string): string {
@@ -836,6 +867,7 @@ ORDER BY ABS(avg_amount) DESC`;
   <header class="header">
     <div class="title-row">
       <h1 class="title">Cash Flow</h1>
+      <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
     </div>
 
     <!-- Account Selector -->

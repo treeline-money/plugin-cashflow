@@ -22,6 +22,12 @@ const migrations: PluginMigration[] = [
         ON plugin_cashflow.scheduled(series_id)
     `,
   },
+  {
+    version: 2,
+    name: "add_currency",
+    // Empty as long as there's only one: then it's the one that everything has.
+    up: `ALTER TABLE plugin_cashflow.scheduled ADD COLUMN IF NOT EXISTS currency VARCHAR`,
+  },
 ];
 
 export const plugin: Plugin = {
