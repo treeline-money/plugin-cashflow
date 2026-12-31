@@ -15,7 +15,8 @@ Project your future account balance based on recurring income and expenses.
 The plugin uses SQL pattern matching to detect recurring transactions:
 - Finds transactions with similar descriptions and amounts
 - Uses fuzzy matching (Jaro-Winkler similarity) to group merchant name variations
-- Calculates average intervals and filters for consistent patterns (low standard deviation)
+- Takes the usual (median) interval, so one skipped month doesn't matter, and filters for consistent patterns (low standard deviation)
+- Leaves out what has stopped, and what's planned already
 - Requires 3+ occurrences to detect a pattern
 
 ## Installation
@@ -56,8 +57,8 @@ Once installed, you'll see "Cash Flow" in the sidebar. The view shows:
 - `Enter` - Edit selected item
 - `a` - Add new item
 - `e` - Edit selected item
-- `d` - Delete item
-- `Shift+d` - Delete entire series
+- `d` - Delete item (asks first)
+- `Shift+d` - Delete entire series (asks first)
 
 ## Development
 
