@@ -257,25 +257,11 @@
         horizonMonths = settings.horizonMonths;
       }
 
-      // Load saved account selection or default to first account
-      const savedSelection = settings.selectedAccountIds;
-      const validAccountIds = new Set(accounts.map(a => a.id));
-
-      if (savedSelection && Array.isArray(savedSelection)) {
-        // Filter to only valid account IDs that still exist
-        const validSaved = savedSelection.filter(id => validAccountIds.has(id));
-        if (validSaved.length > 0) {
-          selectedAccountIds = new Set(validSaved);
-        } else {
-          selectedAccountIds = new Set(accounts.slice(0, 1).map(a => a.id));
-        }
-      } else if (accounts.length > 0) {
-        // Most is paid from a checking account
-        const usual = accounts.find(a => ["checking", "depository"].includes(a.type?.toLowerCase() ?? ""));
-        selectedAccountIds = new Set([(usual ?? accounts[0]).id]);
-      } else {
-        selectedAccountIds = new Set();
-      }
+      // Those chosen before that still exist. Otherwise a checking account: most is paid from one.
+      const ids = new Set(accounts.map(a => a.id));
+      const chosen = (settings.selectedAccountIds ?? []).filter(id => ids.has(id));
+      const usual = accounts.find(a => ["checking", "depository"].includes(a.type?.toLowerCase() ?? "")) ?? accounts[0];
+      selectedAccountIds = new Set(chosen.length > 0 || !usual ? chosen : [usual.id]);
     } catch (e) {
       console.error("Failed to load accounts", e);
     }
