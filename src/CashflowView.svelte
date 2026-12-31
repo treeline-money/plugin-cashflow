@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from "svelte";
   import type { PluginSDK, QueryParam } from "@treeline-money/plugin-sdk";
   import { addDays, everyDays, everyMonths, fromDay, toDay } from "./dates";
+  import Ask from "./Ask.svelte";
   import CurrencyTabs from "./CurrencyTabs.svelte";
   import { currencyOfAccounts, loadCurrencies } from "./currencies";
 
@@ -29,6 +30,7 @@
     id: string;
     name: string;
     balance: number;
+    type: string | null;
   }
 
   interface Suggestion {
@@ -63,6 +65,7 @@
   let showEditModal = $state(false);
   let showExtendModal = $state(false);
   let editingItem = $state<ScheduledItem | null>(null);
+  let deleting = $state<{ item: ScheduledItem; series: boolean } | null>(null);
   let extendDurationMonths = $state(3);
 
   // Form state
@@ -196,7 +199,11 @@
     });
 
     // Tables are created by migrations in index.ts - just load data
-    await reloadData();
+    try {
+      await reloadData();
+    } catch (e) {
+      sdk.toast.error("Couldn't load your cash flow", e instanceof Error ? e.message : String(e));
+    }
     isLoading = false;
 
     containerEl?.focus();
@@ -239,6 +246,7 @@
         id: r[0] as string,
         name: r[1] as string,
         balance: r[2] as number,
+        type: r[3] as string | null,
       }));
 
       // Load saved settings
@@ -262,8 +270,9 @@
           selectedAccountIds = new Set(accounts.slice(0, 1).map(a => a.id));
         }
       } else if (accounts.length > 0) {
-        // Default to first account
-        selectedAccountIds = new Set([accounts[0].id]);
+        // Most is paid from a checking account
+        const usual = accounts.find(a => ["checking", "depository"].includes(a.type?.toLowerCase() ?? ""));
+        selectedAccountIds = new Set([(usual ?? accounts[0]).id]);
       } else {
         selectedAccountIds = new Set();
       }
@@ -358,7 +367,7 @@ merchant_stats AS (
     FIRST(mi.merchant) as description,
     AVG(mi.amount) as avg_amount,
     COUNT(*) + 1 as occurrence_count,
-    AVG(mi.interval_days) as avg_interval,
+    MEDIAN(mi.interval_days) as avg_interval, -- a skipped month doesn't make it quarterly
     STDDEV(mi.interval_days) as stddev_interval,
     MAX(mi.transaction_date) as last_date
   FROM merchant_intervals mi
@@ -378,7 +387,7 @@ ORDER BY ABS(avg_amount) DESC`;
     try {
       const { sql, params } = getSuggestionSQL(Array.from(selectedAccountIds));
       const rows = await sdk.query<any>(sql, params);
-      suggestions = rows.map((r: any) => {
+      const all: Suggestion[] = rows.map((r: any) => {
         const interval = Math.round(r[3] as number);
         let frequency = "monthly";
         if (interval <= 8) frequency = "weekly";
@@ -395,6 +404,13 @@ ORDER BY ABS(avg_amount) DESC`;
           frequency,
           last_date: r[4] as string,
         };
+      });
+      // Not what has stopped, and not what's planned already
+      const today = fromDay(toDay(new Date())).getTime();
+      suggestions = all.filter(s => {
+        const daysAgo = (today - fromDay(s.last_date).getTime()) / 86_400_000;
+        const planned = items.some(i => i.description === s.description && Math.abs(i.amount - s.amount) < 0.005 && i.date >= toDay(new Date()));
+        return daysAgo <= Math.max(45, s.interval_days * 2) && !planned;
       });
     } catch (e) {
       console.error("Failed to load suggestions", e);
@@ -447,10 +463,13 @@ ORDER BY ABS(avg_amount) DESC`;
         }
         formStartDate = toDay(nextDate);
       } else {
-        // For monthly+, use current or next month
-        formStartDate = currentMonth;
+        // The first time that's still to come
+        const every = getIntervalMonths(suggestion.frequency);
+        const [next] = everyMonths(lastDate.getFullYear(), lastDate.getMonth(), formDayOfMonth, every, 240)
+          .filter(day => day > suggestion.last_date.slice(0, 10) && day >= todayStr);
+        formStartDate = (next ?? todayStr).substring(0, 7);
       }
-      formDurationMonths = 3;
+      formDurationMonths = suggestion.frequency === "annual" ? 12 : 3;
     } else {
       formDescription = "";
       formAmount = "";
@@ -473,11 +492,14 @@ ORDER BY ABS(avg_amount) DESC`;
     return crypto.randomUUID();
   }
 
+  function isComplete(day: string): boolean {
+    if (formDescription.trim() && parseFloat(formAmount) && day) return true;
+    sdk.toast.error("Please fill in description, amount and date");
+    return false;
+  }
+
   async function saveNewItem() {
-    if (!formDescription.trim() || !formAmount) {
-      sdk.toast.error("Please fill in description and amount");
-      return;
-    }
+    if (!isComplete(formScheduleType === "once" ? formDate : formStartDate)) return;
 
     const amount = parseFloat(formAmount) * (formIsIncome ? 1 : -1);
 
@@ -556,7 +578,7 @@ ORDER BY ABS(avg_amount) DESC`;
   }
 
   async function saveEditedItem() {
-    if (!editingItem) return;
+    if (!editingItem || !isComplete(formDate)) return;
 
     const amount = parseFloat(formAmount) * (formIsIncome ? 1 : -1);
 
@@ -572,6 +594,18 @@ ORDER BY ABS(avg_amount) DESC`;
     } catch (e) {
       sdk.toast.error("Failed to update", e instanceof Error ? e.message : String(e));
     }
+  }
+
+  function askToDelete(item: ScheduledItem, series: boolean) {
+    deleting = { item, series: series && item.series_id !== null };
+  }
+
+  async function confirmDelete() {
+    const chosen = deleting;
+    deleting = null;
+    closeEditModal();
+    containerEl?.focus();
+    if (chosen) await deleteItem(chosen.item, chosen.series);
   }
 
   async function deleteItem(item: ScheduledItem, deleteAll: boolean = false) {
@@ -814,7 +848,8 @@ ORDER BY ABS(avg_amount) DESC`;
 
   // Keyboard navigation
   function handleKeyDown(e: KeyboardEvent) {
-    if (showAddModal || showEditModal || showExtendModal) return;
+    if (showAddModal || showEditModal || showExtendModal || deleting) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return; // Those belong to the app
 
     switch (e.key) {
       case "j":
@@ -839,10 +874,11 @@ ORDER BY ABS(avg_amount) DESC`;
         }
         break;
       case "d":
+      case "D":
       case "Backspace":
         if (selectedItem) {
           e.preventDefault();
-          deleteItem(selectedItem, e.shiftKey);
+          askToDelete(selectedItem, e.shiftKey);
         }
         break;
     }
@@ -904,11 +940,11 @@ ORDER BY ABS(avg_amount) DESC`;
       </div>
       <div class="summary-card">
         <span class="card-label">Income</span>
-        <span class="card-value positive">+{formatCurrency(totalIncome)}</span>
+        <span class="card-value positive">{totalIncome > 0 ? "+" : ""}{formatCurrency(totalIncome)}</span>
       </div>
       <div class="summary-card">
         <span class="card-label">Expenses</span>
-        <span class="card-value negative">-{formatCurrency(totalExpenses)}</span>
+        <span class="card-value negative">{formatCurrency(totalExpenses > 0 ? -totalExpenses : 0)}</span>
       </div>
       <div class="horizon-selector">
         <button class:active={horizonMonths === 3} onclick={() => setHorizon(3)}>3mo</button>
@@ -1002,7 +1038,7 @@ ORDER BY ABS(avg_amount) DESC`;
           <!-- X-axis labels -->
           <div class="chart-x-labels">
             <span class="x-label first">Today</span>
-            <span class="x-label last">{horizonMonths}mo</span>
+            <span class="x-label last">{formatDate(chartData[chartData.length - 1].date)}</span>
           </div>
         </div>
       </div>
@@ -1230,14 +1266,14 @@ ORDER BY ABS(avg_amount) DESC`;
             <div class="series-actions">
               <button class="link-btn" onclick={openExtendModal}>Extend series</button>
               <span class="separator">·</span>
-              <button class="link-btn danger-link" onclick={() => { deleteItem(editingItem!, true); closeEditModal(); }}>Delete series</button>
+              <button class="link-btn danger-link" onclick={() => askToDelete(editingItem!, true)}>Delete series</button>
             </div>
           </div>
         {/if}
       </div>
 
       <div class="modal-footer">
-        <button class="btn danger" onclick={() => { deleteItem(editingItem!); closeEditModal(); }}>
+        <button class="btn danger" onclick={() => askToDelete(editingItem!, false)}>
           Delete
         </button>
         <div class="footer-spacer"></div>
@@ -1281,6 +1317,19 @@ ORDER BY ABS(avg_amount) DESC`;
   </div>
 {/if}
 
+{#if deleting}
+  {@const { item, series } = deleting}
+  <Ask
+    title={series ? "Delete the whole series?" : "Delete this item?"}
+    message={series
+      ? `All ${items.filter(i => i.series_id === item.series_id).length} times "${item.description}" is planned will be gone, also those in the past.`
+      : `"${item.description}" on ${formatDateLong(item.date)} will be gone.${item.series_id ? " The rest of the series stays." : ""}`}
+    action="Delete"
+    onyes={confirmDelete}
+    onno={() => { deleting = null; if (!showEditModal) containerEl?.focus(); }}
+  />
+{/if}
+
 <style>
   .cashflow-view {
     height: 100%;
@@ -1318,7 +1367,7 @@ ORDER BY ABS(avg_amount) DESC`;
   .add-btn {
     padding: 6px 14px;
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
     border: none;
     border-radius: 6px;
     font-size: 13px;
@@ -1366,7 +1415,7 @@ ORDER BY ABS(avg_amount) DESC`;
   .account-chip.selected {
     background: var(--accent-primary);
     border-color: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .balance-display {
@@ -1444,7 +1493,7 @@ ORDER BY ABS(avg_amount) DESC`;
   .horizon-selector button.active {
     background: var(--accent-primary);
     border-color: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   /* Chart Section */
@@ -1476,7 +1525,7 @@ ORDER BY ABS(avg_amount) DESC`;
   }
 
   .danger-zone {
-    fill: rgba(248, 81, 73, 0.08);
+    fill: color-mix(in srgb, var(--accent-danger) 8%, transparent);
   }
 
   .zero-line {
@@ -1614,7 +1663,7 @@ ORDER BY ABS(avg_amount) DESC`;
     margin-top: var(--spacing-md, 12px);
     padding: 10px 20px;
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
     border: none;
     border-radius: 6px;
     font-size: 14px;
@@ -1669,7 +1718,7 @@ ORDER BY ABS(avg_amount) DESC`;
   }
 
   .table-row.selected {
-    background: var(--bg-active, rgba(88, 166, 255, 0.1));
+    background: var(--bg-active, color-mix(in srgb, var(--accent-primary) 10%, transparent));
     border-left: 2px solid var(--accent-primary, #58a6ff);
     padding-left: calc(var(--spacing-lg, 16px) - 2px);
   }
@@ -1935,7 +1984,7 @@ ORDER BY ABS(avg_amount) DESC`;
   .toggle-buttons button.active {
     background: var(--accent-primary);
     border-color: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .series-note {
@@ -2000,7 +2049,7 @@ ORDER BY ABS(avg_amount) DESC`;
 
   .btn.primary {
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .btn.primary:hover {
@@ -2019,7 +2068,7 @@ ORDER BY ABS(avg_amount) DESC`;
 
   .btn.danger {
     background: var(--accent-danger, #f85149);
-    color: white;
+    color: var(--on-danger, white);
   }
 
   .btn.danger-outline {
@@ -2029,7 +2078,7 @@ ORDER BY ABS(avg_amount) DESC`;
   }
 
   .btn.danger-outline:hover {
-    background: rgba(248, 81, 73, 0.1);
+    background: color-mix(in srgb, var(--accent-danger) 10%, transparent);
   }
 
   /* Small Modal */
