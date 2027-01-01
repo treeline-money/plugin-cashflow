@@ -31,6 +31,10 @@
     name: string;
     balance: number;
     type: string | null;
+    owed: boolean;
+    balanceDay: string | null;
+    /** In the last 90 days */
+    payments: number;
   }
 
   interface Suggestion {
@@ -55,6 +59,7 @@
   let items = $state<ScheduledItem[]>([]);
   let accounts = $state<Account[]>([]);
   let selectedAccountIds = $state<Set<string>>(new Set());
+  let arrivedToday = $state<[accountId: string, amount: number][]>([]);
   let suggestions = $state<Suggestion[]>([]);
   let isLoading = $state(true);
   let horizonMonths = $state(3);
@@ -96,11 +101,22 @@
     const horizonDate = new Date(today);
     horizonDate.setMonth(horizonDate.getMonth() + horizonMonths);
 
+    // What's planned for today and has arrived is in today's balance. It's only taken as the
+    // same if it has exactly that amount.
+    const upToDate = new Set(accounts.filter(a => selectedAccountIds.has(a.id) && (a.balanceDay ?? "") >= toDay(today)).map(a => a.id));
+    const arrived = arrivedToday.filter(([id]) => upToDate.has(id)).map(([, amount]) => Math.round(amount * 100));
+
     // Filter items within horizon and sort by date
     const filtered = items
       .filter(item => {
         const itemDate = new Date(item.date + 'T00:00:00');
         return itemDate >= today && itemDate <= horizonDate;
+      })
+      .filter(item => {
+        const same = item.date === toDay(today) ? arrived.indexOf(Math.round(item.amount * 100)) : -1;
+        if (same === -1) return true;
+        arrived.splice(same, 1);
+        return false;
       })
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
@@ -229,6 +245,7 @@
           SELECT
             account_id,
             balance,
+            snapshot_time,
             ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY snapshot_time DESC) as rn
           FROM balance_snapshots
         )
@@ -236,18 +253,29 @@
           a.account_id,
           COALESCE(NULLIF(a.nickname, ''), NULLIF(a.name, ''), a.account_type, 'Account') as display_name,
           COALESCE(s.balance, 0) as balance,
-          a.account_type
+          a.account_type,
+          a.classification,
+          s.snapshot_time::DATE::VARCHAR as balance_day,
+          (SELECT COUNT(*) FROM transactions t
+           WHERE t.account_id = a.account_id AND t.amount < 0 AND t.transaction_date >= ?::DATE - INTERVAL 90 DAY) as payments
         FROM accounts a
         LEFT JOIN latest_snapshots s ON a.account_id = s.account_id AND s.rn = 1
         ${ownCurrency ? "WHERE a.currency = ?" : ""}
         ORDER BY COALESCE(NULLIF(a.nickname, ''), NULLIF(a.name, ''), a.account_type, 'Account')
-      `, ownCurrency ? [ownCurrency] : []);
+      `, [toDay(new Date()), ...(ownCurrency ? [ownCurrency] : [])]);
       accounts = rows.map((r: any) => ({
         id: r[0] as string,
         name: r[1] as string,
         balance: r[2] as number,
         type: r[3] as string | null,
+        owed: r[4] === "liability",
+        balanceDay: r[5] as string | null,
+        payments: Number(r[6]),
       }));
+      arrivedToday = await sdk.query<[string, number]>(
+        "SELECT account_id, amount FROM transactions WHERE transaction_date = ?::DATE",
+        [toDay(new Date())]
+      );
 
       // Load saved settings
       const settings = await sdk.settings.get<PluginSettings>() || {};
@@ -257,10 +285,11 @@
         horizonMonths = settings.horizonMonths;
       }
 
-      // Those chosen before that still exist. Otherwise a checking account: most is paid from one.
+      // Those chosen before that still exist. Otherwise the account that most is paid from.
       const ids = new Set(accounts.map(a => a.id));
       const chosen = (settings.selectedAccountIds ?? []).filter(id => ids.has(id));
-      const usual = accounts.find(a => ["checking", "depository"].includes(a.type?.toLowerCase() ?? "")) ?? accounts[0];
+      const busiest = [...accounts].sort((a, b) => b.payments - a.payments);
+      const usual = busiest.find(a => ["checking", "depository"].includes(a.type?.toLowerCase() ?? "")) ?? busiest.find(a => !a.owed) ?? busiest[0];
       selectedAccountIds = new Set(chosen.length > 0 || !usual ? chosen : [usual.id]);
     } catch (e) {
       console.error("Failed to load accounts", e);
@@ -765,32 +794,22 @@ ORDER BY ABS(avg_amount) DESC`;
     return CHART_PADDING.top + y;
   }
 
+  // Steps: between two dates, the balance stays as it is.
   let chartPath = $derived.by(() => {
     if (chartData.length < 2) return '';
     return chartData.map((point, i) => {
-      const x = scaleX(new Date(point.date + 'T00:00:00'));
-      const y = scaleY(point.balance);
-      return `${i === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`;
+      const x = scaleX(new Date(point.date + 'T00:00:00')).toFixed(2);
+      const y = scaleY(point.balance).toFixed(2);
+      return i === 0 ? `M ${x} ${y}` : `H ${x} V ${y}`;
     }).join(' ');
   });
 
   let chartAreaPath = $derived.by(() => {
     if (chartData.length < 2) return '';
-    const points = chartData.map((point) => {
-      const x = scaleX(new Date(point.date + 'T00:00:00'));
-      const y = scaleY(point.balance);
-      return { x, y };
-    });
-
-    const linePath = points.map((p, i) =>
-      `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`
-    ).join(' ');
-
-    const lastX = points[points.length - 1].x;
-    const firstX = points[0].x;
+    const [firstX, lastX] = [chartData[0], chartData[chartData.length - 1]].map(p => scaleX(new Date(p.date + 'T00:00:00')));
     const bottomY = CHART_HEIGHT - CHART_PADDING.bottom;
 
-    return `${linePath} L ${lastX.toFixed(2)} ${bottomY} L ${firstX.toFixed(2)} ${bottomY} Z`;
+    return `${chartPath} L ${lastX.toFixed(2)} ${bottomY} L ${firstX.toFixed(2)} ${bottomY} Z`;
   });
 
   let zeroLineY = $derived(scaleY(0));

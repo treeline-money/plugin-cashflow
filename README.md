@@ -4,11 +4,10 @@ Project your future account balance based on recurring income and expenses.
 
 ## Features
 
-- **Auto-detection**: Analyzes your transaction history to find recurring income and expenses (paychecks, bills, subscriptions)
+- **Suggestions**: Finds recurring income and expenses in your transaction history (paychecks, bills, subscriptions), for you to add
 - **Balance projection**: See your projected balance 3, 6, or 12 months into the future
-- **Upcoming transactions**: View a list of expected transactions in chronological order
-- **Hide/unhide**: Exclude false positives from your projections
-- **Monthly summary**: See your estimated monthly income, expenses, and net cash flow
+- **Upcoming items**: See what you've planned in chronological order, with the balance after each one
+- **Summary**: See the lowest balance, and all planned income and expenses
 
 ## How It Works
 
