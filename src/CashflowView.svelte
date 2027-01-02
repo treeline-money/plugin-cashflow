@@ -32,7 +32,6 @@
     balance: number;
     type: string | null;
     owed: boolean;
-    balanceDay: string | null;
     /** In the last 90 days */
     payments: number;
   }
@@ -59,7 +58,6 @@
   let items = $state<ScheduledItem[]>([]);
   let accounts = $state<Account[]>([]);
   let selectedAccountIds = $state<Set<string>>(new Set());
-  let arrivedToday = $state<[accountId: string, amount: number][]>([]);
   let suggestions = $state<Suggestion[]>([]);
   let isLoading = $state(true);
   let horizonMonths = $state(3);
@@ -101,22 +99,11 @@
     const horizonDate = new Date(today);
     horizonDate.setMonth(horizonDate.getMonth() + horizonMonths);
 
-    // What's planned for today and has arrived is in today's balance. It's only taken as the
-    // same if it has exactly that amount.
-    const upToDate = new Set(accounts.filter(a => selectedAccountIds.has(a.id) && (a.balanceDay ?? "") >= toDay(today)).map(a => a.id));
-    const arrived = arrivedToday.filter(([id]) => upToDate.has(id)).map(([, amount]) => Math.round(amount * 100));
-
     // Filter items within horizon and sort by date
     const filtered = items
       .filter(item => {
         const itemDate = new Date(item.date + 'T00:00:00');
         return itemDate >= today && itemDate <= horizonDate;
-      })
-      .filter(item => {
-        const same = item.date === toDay(today) ? arrived.indexOf(Math.round(item.amount * 100)) : -1;
-        if (same === -1) return true;
-        arrived.splice(same, 1);
-        return false;
       })
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
@@ -245,7 +232,6 @@
           SELECT
             account_id,
             balance,
-            snapshot_time,
             ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY snapshot_time DESC) as rn
           FROM balance_snapshots
         )
@@ -255,7 +241,6 @@
           COALESCE(s.balance, 0) as balance,
           a.account_type,
           a.classification,
-          s.snapshot_time::DATE::VARCHAR as balance_day,
           (SELECT COUNT(*) FROM transactions t
            WHERE t.account_id = a.account_id AND t.amount < 0 AND t.transaction_date >= ?::DATE - INTERVAL 90 DAY) as payments
         FROM accounts a
@@ -269,13 +254,8 @@
         balance: r[2] as number,
         type: r[3] as string | null,
         owed: r[4] === "liability",
-        balanceDay: r[5] as string | null,
-        payments: Number(r[6]),
+        payments: Number(r[5]),
       }));
-      arrivedToday = await sdk.query<[string, number]>(
-        "SELECT account_id, amount FROM transactions WHERE transaction_date = ?::DATE",
-        [toDay(new Date())]
-      );
 
       // Load saved settings
       const settings = await sdk.settings.get<PluginSettings>() || {};
